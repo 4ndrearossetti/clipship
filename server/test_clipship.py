@@ -300,6 +300,151 @@ class WebUITests(unittest.TestCase):
         r = self.client.get("/assets/../../etc/passwd", headers=self._auth())
         self.assertEqual(r.status_code, 404)
 
+    # -- Delete -----------------------------------------------------------
+
+    def _csrf_headers(self):
+        return {**self._auth(), "X-Requested-With": "clipship"}
+
+    def test_delete_requires_csrf_header(self):
+        r = self.client.post("/clip/2026-05-31-plain.md/delete", headers=self._auth())
+        self.assertEqual(r.status_code, 403)
+        # File should still exist.
+        self.assertTrue((Path(self.tmp) / "2026-05-31-plain.md").exists())
+
+    def test_delete_removes_markdown_and_assets(self):
+        # Drop an image-style asset that should be cleaned up.
+        (Path(self.tmp) / "assets").mkdir(exist_ok=True)
+        (Path(self.tmp) / "assets" / "2026-05-31-plain-img1.png").write_bytes(b"x")
+        (Path(self.tmp) / "assets" / "2026-05-31-plain-img2.png").write_bytes(b"y")
+        # Unrelated asset stays.
+        (Path(self.tmp) / "assets" / "other-img1.png").write_bytes(b"z")
+
+        r = self.client.post(
+            "/clip/2026-05-31-plain.md/delete", headers=self._csrf_headers()
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse((Path(self.tmp) / "2026-05-31-plain.md").exists())
+        self.assertFalse((Path(self.tmp) / "assets" / "2026-05-31-plain-img1.png").exists())
+        self.assertFalse((Path(self.tmp) / "assets" / "2026-05-31-plain-img2.png").exists())
+        self.assertTrue((Path(self.tmp) / "assets" / "other-img1.png").exists())
+
+    def test_delete_removes_pdf_asset(self):
+        (Path(self.tmp) / "assets").mkdir(exist_ok=True)
+        pdf_path = Path(self.tmp) / "assets" / "2026-05-31-pdf.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4")
+        r = self.client.post(
+            "/clip/2026-05-31-pdf.md/delete", headers=self._csrf_headers()
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(pdf_path.exists())
+        self.assertFalse((Path(self.tmp) / "2026-05-31-pdf.md").exists())
+
+    def test_delete_404_for_unknown(self):
+        r = self.client.post(
+            "/clip/nope.md/delete", headers=self._csrf_headers()
+        )
+        self.assertEqual(r.status_code, 404)
+
+    def test_delete_traversal_blocked(self):
+        r = self.client.post(
+            "/clip/..%2F..%2Fetc%2Fpasswd/delete", headers=self._csrf_headers()
+        )
+        self.assertIn(r.status_code, (404, 308))
+
+    # -- Tag edit ---------------------------------------------------------
+
+    def test_tags_requires_csrf_header(self):
+        r = self.client.post(
+            "/clip/2026-05-31-plain.md/tags",
+            headers=self._auth(),
+            json={"tags": ["x"]},
+        )
+        self.assertEqual(r.status_code, 403)
+
+    def test_tags_update_rewrites_block_style(self):
+        r = self.client.post(
+            "/clip/2026-05-31-plain.md/tags",
+            headers=self._csrf_headers(),
+            json={"tags": ["new", "second"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json["tags"], ["new", "second"])
+        contents = (Path(self.tmp) / "2026-05-31-plain.md").read_text()
+        # Original title and body preserved.
+        self.assertIn('title: "Plain"', contents)
+        self.assertIn("Body.", contents)
+        # Old tags gone, new tags written block-style.
+        self.assertNotIn('tags: ["a", "b"]', contents)
+        self.assertIn("tags:\n  - \"new\"\n  - \"second\"", contents)
+
+    def test_tags_clearing_strips_all(self):
+        r = self.client.post(
+            "/clip/2026-05-31-plain.md/tags",
+            headers=self._csrf_headers(),
+            json={"tags": []},
+        )
+        self.assertEqual(r.status_code, 200)
+        contents = (Path(self.tmp) / "2026-05-31-plain.md").read_text()
+        self.assertNotIn("tags:", contents)
+        self.assertIn("Body.", contents)
+
+    def test_tags_block_style_input_replaced(self):
+        # File starts with block-style frontmatter — make sure we still strip it.
+        path = Path(self.tmp) / "2026-06-01-block.md"
+        path.write_text(
+            "---\n"
+            'title: "Block"\n'
+            'source: "https://example.com"\n'
+            "tags:\n  - old1\n  - old2\n"
+            "---\n\nBody.\n"
+        )
+        r = self.client.post(
+            "/clip/2026-06-01-block.md/tags",
+            headers=self._csrf_headers(),
+            json={"tags": ["fresh"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        contents = path.read_text()
+        self.assertNotIn("old1", contents)
+        self.assertNotIn("old2", contents)
+        self.assertIn("tags:\n  - \"fresh\"", contents)
+        self.assertIn('title: "Block"', contents)
+        self.assertIn("Body.", contents)
+
+    def test_tags_dedupes_and_trims(self):
+        r = self.client.post(
+            "/clip/2026-05-31-plain.md/tags",
+            headers=self._csrf_headers(),
+            json={"tags": [" Foo ", "foo", "bar", ""]},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json["tags"], ["Foo", "bar"])
+
+    def test_tags_404_unknown(self):
+        r = self.client.post(
+            "/clip/missing.md/tags",
+            headers=self._csrf_headers(),
+            json={"tags": ["x"]},
+        )
+        self.assertEqual(r.status_code, 404)
+
+    def test_tags_invalid_payload(self):
+        r = self.client.post(
+            "/clip/2026-05-31-plain.md/tags",
+            headers=self._csrf_headers(),
+            json={"tags": {"not": "a list"}},
+        )
+        self.assertEqual(r.status_code, 400)
+
+    def test_clip_view_renders_action_panel(self):
+        r = self.client.get("/clip/2026-05-31-plain.md", headers=self._auth())
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"clip-actions", r.data)
+        self.assertIn(b"Edit tags", r.data)
+        self.assertIn(b"Delete clip", r.data)
+        # Tag input pre-filled with comma-joined tags.
+        self.assertIn(b'value="a, b"', r.data)
+
 
 if __name__ == "__main__":
     unittest.main()
