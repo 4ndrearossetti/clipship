@@ -1,27 +1,32 @@
 """Clipship web UI.
 
-A read-only browsing interface for the clipped Markdown files in OUTPUT_DIR.
+A browsing interface for the clipped Markdown files in OUTPUT_DIR.
 Lists clips with title/source/tags/date, renders individual clips with their
-images, filters by tag, and does naive full-text search.
-
-Encrypted clips show a badge and the metadata only — decryption stays in the
-extension, where the passphrase lives.
+images, filters by tag, does naive full-text search, and supports editing
+tags / deleting a clip.
 
 Auth: HTTP Basic, credentials from config (WEB_UI_USERNAME, WEB_UI_PASSWORD).
 Disabled by default (WEB_UI_ENABLED = False) so existing receiver-only
 deployments are unaffected.
+
+Mutating endpoints (delete, tag edit) require an `X-Requested-With:
+clipship` header, which the inline JS in the clip view sets. Browsers won't
+attach that header to cross-origin form submissions, which keeps the
+mutating routes out of reach of CSRF attacks against the basic-auth
+session.
 """
 from __future__ import annotations
 
 import hmac
 import html
+import json
 import re
 import time
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from flask import (
-    Flask, Response, abort, redirect, request, send_from_directory, url_for,
+    Flask, Response, abort, jsonify, redirect, request, send_from_directory, url_for,
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -188,6 +193,125 @@ def _safe_subpath(filename: str) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
+# Mutating operations: edit tags, delete clip.
+# ---------------------------------------------------------------------------
+
+_TAGS_LINE_RE = re.compile(r"^tags\s*:\s*(.*)$")
+
+
+def _yaml_escape(s: str) -> str:
+    return (s or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _strip_tags_block(fm_text: str) -> str:
+    """Remove the `tags:` entry (flow or block style) from a frontmatter body."""
+    out = []
+    lines = fm_text.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _TAGS_LINE_RE.match(line.lstrip()):
+            # Inline form (`tags: [a, b]` or `tags: foo`) is one line.
+            rest = _TAGS_LINE_RE.match(line.lstrip()).group(1).strip()
+            i += 1
+            if not rest:
+                # Block-style continuation: swallow indented `- item` lines.
+                while i < len(lines) and lines[i].lstrip().startswith("- "):
+                    i += 1
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def _render_tags_block(tags: list[str]) -> str:
+    if not tags:
+        return ""
+    return "tags:\n" + "\n".join(f'  - "{_yaml_escape(t)}"' for t in tags)
+
+
+def _replace_tags(text: str, new_tags: list[str]) -> str:
+    """Rewrite a clip's frontmatter so its `tags` key matches `new_tags`."""
+    m = _FM_RE.match(text)
+    if not m:
+        # No frontmatter at all — synthesise a minimal one so the tags survive.
+        block = _render_tags_block(new_tags)
+        if not block:
+            return text
+        return f"---\n{block}\n---\n{text}"
+    fm_text = m.group(1)
+    body = text[m.end():]
+    stripped = _strip_tags_block(fm_text).rstrip("\n")
+    block = _render_tags_block(new_tags)
+    if block:
+        new_fm = f"{stripped}\n{block}" if stripped else block
+    else:
+        new_fm = stripped
+    # `_FM_RE` consumed the trailing `\n`s after the closing `---`, so `body`
+    # has no leading newline; add a blank line as the standard separator.
+    if body:
+        return f"---\n{new_fm}\n---\n\n{body.lstrip(chr(10))}"
+    return f"---\n{new_fm}\n---\n"
+
+
+def _normalize_tags(raw) -> list[str] | None:
+    """Coerce a request payload into a tidy list of tag strings, or None if invalid."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [p.strip() for p in raw.split(",")]
+    elif isinstance(raw, list):
+        items = []
+        for p in raw:
+            if not isinstance(p, str):
+                return None
+            items.append(p.strip())
+    else:
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in items:
+        if not t:
+            continue
+        if len(t) > 64:
+            t = t[:64]
+        key = t.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
+
+
+def _delete_clip_files(p: Path) -> None:
+    """Delete `p` plus any assets the receiver may have written alongside it."""
+    stem = p.stem
+    p.unlink()
+    assets_root = OUTPUT_DIR / ASSETS_SUBDIR
+    if not assets_root.exists():
+        return
+    # Image assets are written as `{stem}-img{n}.{ext}`; PDFs as `{stem}.pdf`.
+    for asset in assets_root.glob(f"{stem}-img*"):
+        try:
+            asset.unlink()
+        except OSError:
+            pass
+    pdf = assets_root / f"{stem}.pdf"
+    if pdf.is_file():
+        try:
+            pdf.unlink()
+        except OSError:
+            pass
+
+
+def _csrf_ok() -> bool:
+    """Cheap CSRF defence: the inline JS sets X-Requested-With; cross-origin
+    form submissions cannot, and a fetch() that sets it triggers preflight,
+    which we never answer."""
+    return request.headers.get("X-Requested-With", "").lower() == "clipship"
+
+
+# ---------------------------------------------------------------------------
 # Templates — inline, tiny, no Jinja file overhead.
 # ---------------------------------------------------------------------------
 
@@ -266,6 +390,31 @@ article blockquote {{
 }}
 .frontmatter h1 {{ margin: 0 0 8px; font-size: 24px; line-height: 1.25; }}
 .empty {{ text-align: center; color: var(--muted); padding: 60px 0; }}
+.clip-actions {{
+  margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--border);
+  display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap;
+}}
+.clip-actions details summary {{
+  cursor: pointer; color: var(--muted); font-size: 13px; user-select: none;
+}}
+.clip-actions form {{
+  margin-top: 8px; display: flex; gap: 8px; align-items: center;
+  flex-wrap: wrap;
+}}
+.clip-actions input[type="text"] {{
+  flex: 1; min-width: 220px; padding: 6px 10px; font-size: 13px;
+  background: var(--bg); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 6px;
+}}
+.clip-actions button {{
+  padding: 6px 12px; font-size: 13px; cursor: pointer;
+  background: var(--bg); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 6px;
+}}
+.clip-actions button:hover {{ border-color: var(--accent); color: var(--accent); }}
+.clip-actions button.danger {{ margin-left: auto; }}
+.clip-actions button.danger:hover {{ border-color: #dc2626; color: #dc2626; }}
+#tag-status {{ font-size: 12px; }}
 </style>
 </head><body>
 <header>
@@ -402,12 +551,93 @@ def view_clip(filename: str):
     head = '<div class="frontmatter">'
     head += f"<h1>{html.escape(title)}</h1>"
     head += "".join(meta_lines)
-    if tag_html:
-        head += f'<div style="margin-top:8px">{tag_html}</div>'
-    head += '</div>'
+    tags = fm.get("tags") if isinstance(fm.get("tags"), list) else []
+    head += '<div id="clip-tags" style="margin-top:8px">'
+    head += tag_html
+    head += "</div>"
+    head += _render_clip_actions(filename, tags)
+    head += "</div>"
 
     rendered = _render_markdown(body_md, filename)
     return _render_page(title, head + f'<article>{rendered}</article>')
+
+
+def _js_str(value) -> str:
+    """JSON-encode a string for safe embedding inside a <script> tag."""
+    return json.dumps(value).replace("</", "<\\/")
+
+
+def _render_clip_actions(filename: str, tags: list[str]) -> str:
+    tags_csv = html.escape(", ".join(tags))
+    return f"""
+<div class="clip-actions">
+  <details class="tag-edit">
+    <summary>Edit tags</summary>
+    <form id="tag-form" onsubmit="return clipshipSaveTags(event)">
+      <input type="text" id="tag-input" value="{tags_csv}"
+             placeholder="comma-separated tags"
+             autocomplete="off" spellcheck="false">
+      <button type="submit">Save</button>
+      <span id="tag-status" class="muted"></span>
+    </form>
+  </details>
+  <button type="button" class="danger" onclick="clipshipDelete()">Delete clip</button>
+</div>
+<script>
+(function() {{
+  var filename = {_js_str(filename)};
+  var deleteUrl = {_js_str(url_for("delete_clip", filename=filename))};
+  var tagsUrl = {_js_str(url_for("update_tags", filename=filename))};
+  var homeUrl = {_js_str(url_for("index"))};
+  var tagBase = {_js_str(url_for("tag_view", tag="__"))};
+  function headers() {{
+    return {{ "Content-Type": "application/json", "X-Requested-With": "clipship" }};
+  }}
+  window.clipshipDelete = function() {{
+    if (!confirm("Delete this clip and its assets? This cannot be undone.")) return;
+    fetch(deleteUrl, {{ method: "POST", headers: headers() }})
+      .then(function(r) {{
+        if (r.ok) {{ window.location = homeUrl; return; }}
+        return r.text().then(function(t) {{ alert("Delete failed: " + (t || r.status)); }});
+      }})
+      .catch(function(e) {{ alert("Delete failed: " + e); }});
+  }};
+  window.clipshipSaveTags = function(e) {{
+    e.preventDefault();
+    var raw = document.getElementById("tag-input").value;
+    var tags = raw.split(",").map(function(s) {{ return s.trim(); }}).filter(Boolean);
+    var status = document.getElementById("tag-status");
+    status.textContent = "Saving…";
+    fetch(tagsUrl, {{
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({{ tags: tags }}),
+    }})
+      .then(function(r) {{ return r.json().then(function(j) {{ return {{ ok: r.ok, j: j }}; }}); }})
+      .then(function(res) {{
+        if (!res.ok) {{ status.textContent = "Failed: " + (res.j.error || "error"); return; }}
+        status.textContent = "Saved.";
+        renderTags(res.j.tags || []);
+      }})
+      .catch(function(e) {{ status.textContent = "Failed: " + e; }});
+    return false;
+  }};
+  function renderTags(tags) {{
+    var container = document.getElementById("clip-tags");
+    container.innerHTML = "";
+    tags.forEach(function(t) {{
+      var a = document.createElement("a");
+      a.className = "tag";
+      a.href = tagBase.replace(/__$/, encodeURIComponent(t));
+      a.textContent = t;
+      container.appendChild(a);
+    }});
+    var input = document.getElementById("tag-input");
+    if (input) input.value = tags.join(", ");
+  }}
+}})();
+</script>
+"""
 
 
 def _render_markdown(text: str, source_md_name: str) -> str:
@@ -435,6 +665,40 @@ def tag_view(tag: str):
     body = f'<h2 style="margin:0 0 16px;font-size:20px">Tag: {html.escape(tag)}</h2>'
     body += "".join(_render_clip_row(c) for c in clips)
     return _render_page(f"tag: {tag}", body)
+
+
+@app.post("/clip/<path:filename>/delete")
+def delete_clip(filename: str):
+    if not _csrf_ok():
+        abort(403)
+    p = _safe_subpath(filename)
+    if not p:
+        abort(404)
+    try:
+        _delete_clip_files(p)
+    except OSError as e:
+        return Response(f"Could not delete: {e}\n", status=500, mimetype="text/plain")
+    return jsonify({"status": "ok"})
+
+
+@app.post("/clip/<path:filename>/tags")
+def update_tags(filename: str):
+    if not _csrf_ok():
+        abort(403)
+    p = _safe_subpath(filename)
+    if not p:
+        abort(404)
+    payload = request.get_json(silent=True) or {}
+    new_tags = _normalize_tags(payload.get("tags"))
+    if new_tags is None:
+        return jsonify({"status": "error", "error": "invalid tags"}), 400
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        new_text = _replace_tags(text, new_tags)
+        p.write_text(new_text, encoding="utf-8")
+    except OSError as e:
+        return jsonify({"status": "error", "error": f"write failed: {e}"}), 500
+    return jsonify({"status": "ok", "tags": new_tags})
 
 
 @app.get("/assets/<path:subpath>")
