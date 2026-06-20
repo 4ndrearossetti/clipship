@@ -57,11 +57,14 @@ internet but is only ever written to by the user's own browser.
 ## Web UI
 
 The optional web UI exposes the inbox over HTTP Basic auth, with the
-credential check done in constant time via `hmac.compare_digest`. The
-systemd unit runs the service with `ReadOnlyPaths=<inbox>`, so even a
-compromised UI process cannot modify the data it serves. It binds to
+credential check done in constant time via `hmac.compare_digest`. It
+supports editing tags and deleting clips, so the systemd unit grants the
+service `ReadWritePaths=<inbox>` (no other writable paths). It binds to
 `127.0.0.1` by default — public access requires terminating TLS in front
-of it via the same reverse proxy you already use for `/clip`.
+of it via the same reverse proxy you already use for `/clip`. Mutating
+endpoints require an `X-Requested-With: clipship` header, which the inline
+JS sets but a cross-origin form submission cannot, defusing CSRF against
+the basic-auth credentials.
 
 ## Secret strength
 
